@@ -160,7 +160,11 @@ def create_task(current_user):
     description = data.get('description')
     due_date = data.get('due_date')
     priority = data.get('priority', 'medium')
-    
+    tags = data.get('tags', []) #New: get tags from request data
+
+    if not title:
+        return jsonify({'message': 'Title is required.'}), 400
+
     conn = get_db_connection()
     if not conn:
         return jsonify({'message': 'Database connection error.'}), 500
@@ -168,60 +172,106 @@ def create_task(current_user):
     try:
         cur = conn.cursor()
         cur.execute(
-            "INSERT INTO tasks (title, description, due_date, priority, user_id) VALUES (%s, %s, %s, %s, %s)",
+            "INSERT INTO tasks (title, description, due_date, priority, user_id) VALUES (%s, %s, %s, %s, %s) RETURNING id",
             (title, description, due_date, priority, current_user['id'])
         )
+        task_id = cur.fetchone()[0]
+
+        # handle tags
+        for tag_name in tags:
+            cur.execute("SELECT id FROM tags WHERE name = %s", (tag_name,))
+            tag = cur.fetchone()
+            tag_id = None
+
+            if tag:
+                tag_id = tag[0]
+            else:
+                cur.execute("INSERT INTO tags (name) VALUES (%s) RETURNING id", (tag_name,))
+                tag_id = cur.fetchone()[0]
+            if tag_id:
+                cur.execute("INSERT INTO task_tags (task_id, tag_id) VALUES (%s, %s) ON CONFLICT DO NOTHING", (task_id, tag_id))
+
         conn.commit()
+        cur.close()
+        conn.close()
+
         return jsonify({'message': 'Task created successfully!'}), 201
-    except Error as e:
+    except Exception as e:
         conn.rollback()
-        print(f"Error creating task: {e}")
-        return jsonify({'message': 'An error occurred.'}), 500
-    finally:
-        if conn:
-            cur.close()
-            conn.close()
+        conn.close()
+        return jsonify({'message': str(e)}), 500
 
 
 @app.route('/tasks', methods=['GET'])
 @token_required
 def get_tasks(current_user):
+    user_id = current_user['id']
     conn = get_db_connection()
     if not conn:
         return jsonify({'message': 'Database connection error.'}), 500
-    
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT id, title, description, is_completed, due_date, priority, created_at, user_id FROM tasks WHERE user_id = %s", (current_user['id'],))
-        tasks = [
-            {
-                'id': row[0],
-                'title': row[1],
-                'description': row[2],
-                'is_completed': row[3],
-                'due_date': row[4].isoformat() if row[4] else None,
-                'priority': row[5],
-                'created_at': row[6].isoformat(),
-                'user_id': row[7]
-            } for row in cur.fetchall()
-        ]
-        return jsonify(tasks)
-    except Error as e:
-        print(f"Error fetching tasks: {e}")
-        return jsonify({'message': 'An error occurred.'}), 500
-    finally:
-        if conn:
-            cur.close()
-            conn.close()
 
+    cur = conn.cursor()
+
+    # Get query parameters for filtering
+    priority_filter = request.args.get('priority')
+    sort_by = request.args.get('sort_by', 'created_at') #default sorting by creation date
+    sort_order = request.args.get('sort_order', 'desc') #default sorting order is descending
+
+    # Updated query to fetch tags for each task
+    query = """
+        SELECT t.id, t.title, t.description, t.priority, t.is_completed, t.created_at, t.due_date,
+               ARRAY_AGG(tag_name) as tags,
+               ARRAY_AGG(tag_id) as tag_ids
+        FROM tasks t
+        LEFT JOIN (
+            SELECT tt.task_id, tt.tag_id, ta.name as tag_name
+            FROM task_tags tt
+            JOIN tags ta ON tt.tag_id = ta.id
+        ) tags_info ON tags_info.task_id = t.id
+        WHERE t.user_id = %s
+    """
+    params = [user_id]
+    # Add filtering by priority if provided
+    if priority_filter and priority_filter in ['low', 'medium', 'high']:
+        query += " AND priority = %s"
+        params.append(priority_filter)
+
+    query += " GROUP BY t.id"
+
+    # Add sorting if provided
+    if sort_by in ['title', 'priority', 'created_at', 'due_date']:
+        order = 'ASC' if sort_order.lower() == 'asc' else 'DESC'
+        query += f" ORDER BY t.{sort_by} {order}"
+
+    cur.execute(query, tuple(params))
+    tasks = cur.fetchall()
+    cur.close()
+    conn.close()
+
+    # Convert tasks to JSON format
+    task_list = []
+    for task in tasks:
+        task_list.append({
+            'id': task[0],
+            'title': task[1],
+            'description': task[2],
+            'priority': task[3],
+            'is_completed': task[4],
+            'created_at': task[5].isoformat(),
+            'due_date': task[6].isoformat() if task[6] else None,
+            'tags': task[7] if task[7] != [None] else []
+        })
+
+    return jsonify(task_list), 200
 
 @app.route('/tasks/<int:task_id>', methods=['GET'])
 @token_required
 def get_task(current_user, task_id):
+    #user_id = current_user['id']
     conn = get_db_connection()
     if not conn:
         return jsonify({'message': 'Database connection error.'}), 500
-    
+
     try:
         cur = conn.cursor()
         cur.execute(
@@ -332,5 +382,113 @@ def delete_task(current_user, task_id):
             cur.close()
             conn.close()
 
+# --- Helper function to get the user profile ---
+def get_user_profile(user_id):
+    conn = get_db_connection()
+    if not conn:
+        return None
+
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT full_name, avatar_url FROM profiles WHERE user_id = %s", 
+        (user_id,)
+    )
+    profile = cur.fetchone()
+    cur.close()
+    conn.close()
+
+    return profile
+
+# --- New Routes for User Profile ---
+@app.route('/profile', methods=['GET', 'PUT'])
+@token_required
+def profile(current_user):
+    user_id = current_user['id']
+
+    if request.method == 'GET':
+        profile_data = get_user_profile(user_id)
+        if profile_data:
+            return jsonify({
+                'full_name': profile_data[0],
+                'avatar_url': profile_data[1]
+            }), 200
+        else:
+            # if no profile exists, create a default one
+            conn = get_db_connection()
+            cur = conn.cursor()
+            cur.execute("INSERT INTO profiles (user_id) VALUES (%s) RETURNING full_name, avatar_url",  (user_id,))
+            conn.commit()
+            new_profile = cur.fetchone()
+            cur.close()
+            conn.close()
+            return jsonify({'full_name': new_profile[0], 'avatar_url': new_profile[1]}), 200
+        
+    elif request.method == 'PUT':
+        data = request.get_json()
+        full_name = data.get('full_name')
+        avatar_url = data.get('avatar_url')
+        
+        if not full_name and not avatar_url:
+            return jsonify({'message': 'No fields to update.'}), 400
+
+        updates = []
+        params = []
+        if full_name:
+            updates.append("full_name = %s")
+            params.append(full_name)
+        if avatar_url:
+            updates.append("avatar_url = %s")
+            params.append(avatar_url)
+
+       # update_query = f"UPDATE profiles SET {', '.join(updates)} WHERE user_id = %s"
+        params.append(user_id)
+
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute(
+            f"UPDATE profiles SET {', '.join(updates)} WHERE user_id = %s",
+            tuple(params)
+        )
+        conn.commit()
+        cur.close()
+        conn.close()
+
+        return jsonify({'message': 'Profile updated successfully!'}), 200
+
+
+# --- New Route for Getting and Creating Tags ---
+@app.route('/tags', methods=['GET', 'POST'])
+@token_required
+def tags(current_user):
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({'message': 'Database connection error.'}), 500
+
+    cur = conn.cursor()
+
+    if request.method == 'GET':
+        cur.execute("SELECT id, name FROM tags")
+        tags_list = [{'id': tag[0], 'name': tag[1]} for tag in cur.fetchall()]
+        cur.close()
+        conn.close()
+        return jsonify(tags_list), 200
+    
+    elif request.method == 'POST':
+        data = request.get_json()
+        name = data.get('name')
+        if not name:
+            return jsonify({'message': 'Tag name is required.'}), 400
+        
+        try:
+            cur.execute("INSERT INTO tags (name) VALUES (%s) RETURNING id", (name,))
+            new_tag = cur.fetchone()
+            conn.commit()
+            cur.close()
+            conn.close()
+            return jsonify({'id': new_tag[0], 'name': new_tag[1]}), 201
+        except psycopg2.IntegrityError:
+            cur.close()
+            conn.close()
+            return jsonify({'message': f'Tag "{name}" already exists.'}), 409
 if __name__ == '__main__':
     app.run(debug=True)
